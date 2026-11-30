@@ -26,6 +26,25 @@ scope here. Running several MATLABs concurrently is the normal case.
 - A MATLAB install (R2023a+ recommended); pin with `matlabRoot` config or
   `MATLAB_ROOT`.
 
+## Simulink Agentic Toolkit (optional extension)
+
+If the [Simulink Agentic Toolkit](https://github.com/matlab/simulink-agentic-toolkit)
+toolbox is installed for the MATLAB that `mat` launches, its nine `model_*`
+tools (`model_overview` / `model_read` / `model_edit` / `model_check` /
+`model_read_diagnostics` / `model_test` / `model_query_params` /
+`model_resolve_params` / `model_scan`) register **automatically** as native
+tools alongside the MATLAB core set. The plugin reads `mat simulink_tools` at
+load time (upstream's tools-file extension contract), so tool names,
+descriptions, schemas and `annotations` stay MathWorks-authored and track the
+installed toolbox version; nothing to configure or restart when the toolbox
+appears or updates. Without the toolbox the plugin is unchanged — MATLAB core
+only. The tools run headless: the same registry sessions as the core tools, no
+MCP server and no `shareMATLABSession`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `modelTimeoutMs` | 600000 | per-call budget for `model_*` (compile + simulate inside one call) |
+
 ## Configuration (`cordis.patch.yml`)
 
 | Key | Default | Meaning |
@@ -35,6 +54,7 @@ scope here. Running several MATLABs concurrently is the normal case.
 | `matlabRoot` | CLI discovery | `MATLAB_ROOT` fallback |
 | `evalTimeoutMs` | 120000 | per-call budget |
 | `startTimeoutMs` | 300000 | cold-start budget |
+| `modelTimeoutMs` | 600000 | per-call budget for Simulink `model_*` tools |
 | `maxOutputBytes` | 2000000 | output truncation |
 
 ## Tests

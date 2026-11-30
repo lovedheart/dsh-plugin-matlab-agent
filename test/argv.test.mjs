@@ -6,13 +6,16 @@ import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { argvFor, apply, Config } from "../index.js";
 
-// Full config as the host would hand it to apply() after applying Config defaults.
+// Full config as the host would hand it to apply() after applying Config
+// defaults. binPath deliberately does not exist: apply() must register the
+// MATLAB core 9 deterministically, with Simulink discovery falling to [].
 const CFG = {
-  binPath: "~/matlab-agent/bin/mat",
+  binPath: "/nonexistent/mat-for-tests",
   agentHome: "",
   matlabRoot: "",
   evalTimeoutMs: 120000,
   startTimeoutMs: 300000,
+  modelTimeoutMs: 600000,
   maxOutputBytes: 2000000,
 };
 
@@ -108,8 +111,10 @@ test("Config applies defaults and rejects sub-floor budget values", () => {
   const d = Config({});
   assert.equal(d.evalTimeoutMs, 120000);
   assert.equal(d.startTimeoutMs, 300000);
+  assert.equal(d.modelTimeoutMs, 600000);
   assert.equal(d.maxOutputBytes, 2000000);
   assert.throws(() => Config({ evalTimeoutMs: 0 }), /evalTimeoutMs/);
+  assert.throws(() => Config({ modelTimeoutMs: 999 }), /modelTimeoutMs/);
   assert.throws(() => Config({ startTimeoutMs: -1 }), /startTimeoutMs/);
   assert.throws(() => Config({ maxOutputBytes: 10 }), /maxOutputBytes/);
 });

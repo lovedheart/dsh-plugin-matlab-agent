@@ -16,13 +16,13 @@
  * tools/{single,multisession}/<tool>/definition.go.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { isAbsolute, resolve as resolvePath, sep } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 
-export { apply, argvFor, Config, inject, name };
+export { apply, argvFor, argvForSatk, Config, inject, name };
 
 const name = "tool-matlab-agent";
 const inject = ["tools", "systemPrompt"];
@@ -48,6 +48,10 @@ const Config = z.object({
   // would otherwise silently disable timeouts or the output cap.
   evalTimeoutMs: z.natural().min(1000).default(120000),
   startTimeoutMs: z.natural().min(1000).default(300000),
+  // Wall-clock budget for a Simulink model_* call: model_edit and model_test
+  // can compile and simulate inside one call, so they get more than the
+  // plain-eval budget above.
+  modelTimeoutMs: z.natural().min(1000).default(600000),
   maxOutputBytes: z.natural().min(1024).default(2000000),
 });
 
@@ -444,7 +448,84 @@ const TOOL_SPECS = {
   },
 };
 
-/** Env for a mat invocation lives above, next to expandUser(). */
+// ---------------------------------------------------------------- simulink --
+
+/**
+ * Upstream ships the Simulink tools as a tools-file extension: a JSON pair of
+ * {tools: MCP definitions, signatures: {function, input.order}} resolved by
+ * the MCP server into a positional MATLAB call. We read the same file through
+ * `mat simulink_tools --json` (the CLI owns discovery and version selection),
+ * so tool names, descriptions, schemas and annotations stay MathWorks-authored
+ * instead of hand-copied. Returns [] when the toolbox is not installed — the
+ * plugin then stays exactly the MATLAB core surface.
+ */
+function discoverSimulinkTools(cfg) {
+  let res;
+  try {
+    res = spawnSync(matBin(cfg), ["--json", "simulink_tools"], {
+      encoding: "utf8",
+      env: buildEnv(cfg),
+      timeout: 30000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+  } catch {
+    return [];
+  }
+  if (!res || res.status !== 0) return [];
+  const parsed = parseJson(res.stdout || "");
+  if (!parsed || !Array.isArray(parsed.tools)) return [];
+  const out = [];
+  for (const def of parsed.tools) {
+    const sig = (parsed.signatures || {})[def && def.name];
+    const props = def && def.inputSchema && def.inputSchema.properties;
+    if (!sig || !props) continue;
+    const parameters = {};
+    let usable = true;
+    for (const key of sig.input.order) {
+      const p = props[key];
+      if (!p) {
+        usable = false;
+        break;
+      }
+      // session_id is OUR session selector; a real arg of that name would collide.
+      if (key === "session_id") {
+        usable = false;
+        break;
+      }
+      parameters[key] = { type: p.type || "string", description: p.description || "", required: (def.inputSchema.required || []).includes(key) };
+    }
+    if (!usable) continue;
+    const ann = def.annotations || {};
+    out.push({
+      name: def.name,
+      spec: { description: def.description || def.title || def.name, parameters },
+      signature: sig,
+      readOnly: ann.readOnlyHint === true && ann.idempotentHint !== false,
+    });
+  }
+  return out;
+}
+
+/**
+ * argv for one Simulink call: every argument the signature orders is passed
+ * explicitly (matching upstream's flag-free positional assembler) as a string,
+ * since all SATK schema types are string/number/integer/boolean and mat
+ * re-parses them. Args the signature does not order are dropped, never guessed.
+ */
+function argvForSatk(entry, a) {
+  const argv = [entry.name];
+  const session = sessionArg(a.session_id);
+  if (session) argv.push("--session", session);
+  for (const key of entry.signature.input.order) {
+    if (a[key] === undefined || a[key] === null) {
+      throw new Error("Missing required argument \"" + key + "\" for " + entry.name + ".");
+    }
+    argv.push("--" + key, String(a[key]));
+  }
+  return argv;
+}
+
+
 
 function parseJson(text) {
   try {
@@ -503,17 +584,26 @@ async function startSession(cfg, exec) {
 /**
  * Execute one tool: build argv, run mat, lazily start a session on demand, and
  * map the CLI result to the shared { text, note, session_id } shape.
+ * satkEntry (when set) carries a Simulink extension definition + signature;
+ * its argv/budget/lazy paths replace the static TOOL_SPECS ones.
  */
-async function runTool(cfg, tool, args, exec) {
+async function runTool(cfg, tool, args, exec, satkEntry) {
   const env = buildEnv(cfg);
   const bin = matBin(cfg);
   const jsonTool = tool === "start_matlab_session" || tool === "list_available_matlabs";
   // Inner budgets; the host budget (toolBudgetMs) carries an extra margin on
   // top so our own kill message, not a bare host abort, explains a timeout.
-  const budget = tool === "start_matlab_session" ? cfg.startTimeoutMs + START_GRACE_MS : cfg.evalTimeoutMs;
+  const budget =
+    tool === "start_matlab_session"
+      ? cfg.startTimeoutMs + START_GRACE_MS
+      : satkEntry
+        ? cfg.modelTimeoutMs
+        : cfg.evalTimeoutMs;
 
   const invoke = async (a) => {
-    const argv = argvFor(tool, a, { maxTimeoutSecs: Math.floor(cfg.startTimeoutMs / 1000) });
+    const argv = satkEntry
+      ? argvForSatk(satkEntry, a)
+      : argvFor(tool, a, { maxTimeoutSecs: Math.floor(cfg.startTimeoutMs / 1000) });
     if (jsonTool) argv.unshift("--json");
     return runMat(bin, argv, { timeoutMs: budget, signal: exec?.signal, maxOutputBytes: cfg.maxOutputBytes, env });
   };
@@ -523,7 +613,7 @@ async function runTool(cfg, tool, args, exec) {
   // Lazy start: a default-session tool with no running session (exit 3, not a
   // "multiple sessions" ambiguity) boots one and retries — matching upstream's
   // lazy MATLAB startup, and still never needing shareMATLABSession.
-  if (res.code === 3 && DEFAULT_SESSION_TOOLS.has(tool) && sessionArg(args.session_id) === null) {
+  if (res.code === 3 && (DEFAULT_SESSION_TOOLS.has(tool) || satkEntry) && sessionArg(args.session_id) === null) {
     if (/multiple sessions/i.test((res.stderr || "") + "\n" + (res.stdout || ""))) {
       return {
         text: "",
@@ -611,12 +701,17 @@ async function runTool(cfg, tool, args, exec) {
 
 function apply(ctx, config) {
   const cfg = config;
+  const simulink = discoverSimulinkTools(cfg);
 
+  const satkNote = simulink.length
+    ? " When the Simulink Agentic Toolkit toolbox is installed, its model_* tools (model_overview, model_read, model_edit, model_check, model_read_diagnostics, model_test, model_query_params, model_resolve_params, model_scan) operate on models in those sessions: read before editing, model_check after every edit, model_test to verify; they share the dedicated model tool timeout."
+    : " Simulink model tools are not installed on this box (Simulink Agentic Toolkit absent): MATLAB work only.";
   ctx.systemPrompt.section({
     name: "tool:matlab",
     order: 112,
     text:
-      "The MATLAB tools run MATLAB code through a local, token-lean CLI (no MCP). start_matlab_session launches an independent headless session and returns its session_id. evaluate_matlab_code / check_matlab_code / run_matlab_file / run_matlab_test_file / detect_matlab_toolboxes run against the sole running session, or a chosen one via session_id; if none is running they implicitly start one (that first call pays MATLAB's cold start), and if several are running they refuse until you pass session_id. Running several MATLABs at once is the norm — use list_available_matlabs to see live session ids, and stop_matlab_session to release one. MATLABs the tools launch never require shareMATLABSession(); that command only matters for attaching to a MATLAB the user opened by hand, which these tools do not do.",
+      "The MATLAB tools run MATLAB code through a local, token-lean CLI (no MCP). start_matlab_session launches an independent headless session and returns its session_id. evaluate_matlab_code / check_matlab_code / run_matlab_file / run_matlab_test_file / detect_matlab_toolboxes run against the sole running session, or a chosen one via session_id; if none is running they implicitly start one (that first call pays MATLAB's cold start), and if several are running they refuse until you pass session_id. Running several MATLABs at once is the norm — use list_available_matlabs to see live session ids, and stop_matlab_session to release one. MATLABs the tools launch never require shareMATLABSession(); that command only matters for attaching to a MATLAB the user opened by hand, which these tools do not do." +
+      satkNote,
   });
 
   for (const [tool, spec] of Object.entries(TOOL_SPECS)) {
@@ -635,6 +730,37 @@ function apply(ctx, config) {
     );
   }
 
-  console.log("[dsh-plugin-matlab-agent] loaded — registered " + Object.keys(TOOL_SPECS).length + " MATLAB tools (bin=" + matBin(cfg) + ")");
+  for (const entry of simulink) {
+    const parameters = { ...entry.spec.parameters };
+    parameters.session_id = {
+      type: "integer",
+      description: "Target MATLAB session holding the model; omit to use the sole running session.",
+    };
+    ctx.tools.register(
+      defineTool({
+        name: entry.name,
+        description: entry.spec.description,
+        parameters,
+        output: { schema: OUT_SCHEMA, render: renderOut },
+        timeoutMs: cfg.modelTimeoutMs + ABORT_GRACE_MS,
+        // Same rule as the core tools: without session_id a call may lazy-start
+        // a MATLAB, which mutates shared session state.
+        isConcurrencySafe: (a) => !!a.session_id,
+        async execute(args, exec) {
+          return runTool(cfg, entry.name, args || {}, exec, entry);
+        },
+      }),
+    );
+  }
+
+  console.log(
+    "[dsh-plugin-matlab-agent] loaded — registered " +
+      Object.keys(TOOL_SPECS).length +
+      " MATLAB tools" +
+      (simulink.length ? " + " + simulink.length + " Simulink Agentic Toolkit tools" : " (Simulink tools not installed)") +
+      " (bin=" +
+      matBin(cfg) +
+      ")",
+  );
 }
 

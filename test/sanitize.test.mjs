@@ -44,7 +44,7 @@ const toolsWith = (binPath, over = {}) => {
   const tools = new Map();
   apply(
     { tools: { register: (x) => tools.set(x.name, x) }, systemPrompt: { section: () => {} } },
-    { binPath, agentHome: "", matlabRoot: "", evalTimeoutMs: 5000, startTimeoutMs: 5000, maxOutputBytes: 5000, ...over },
+    { binPath, agentHome: "", matlabRoot: "", evalTimeoutMs: 5000, startTimeoutMs: 5000, modelTimeoutMs: 5000, maxOutputBytes: 5000, ...over },
   );
   return tools;
 };
@@ -244,4 +244,56 @@ test("lazy start emits clamped --timeout, NO --matlab_root flag, then retries", 
   assert.match(argv, /--timeout 5(\s|$)/, "lazy start must clamp --timeout to the start budget: " + argv);
   // The flag outranks a user-exported MATLAB_ROOT in mat — it must NEVER appear.
   assert.doesNotMatch(argv, /--matlab_root/, "lazy start must rely on MATLAB_ROOT env, not the flag: " + argv);
+});
+
+test("Simulink tools register dynamically and route argv through the CLI", async (t) => {
+  const log = join(tmpdir(), `satk-argv-${process.pid}-${t.name}`);
+  const writeLog = (s) => writeFileSync(log, s);
+  t.after(() => rmSync(log, { force: true }));
+  const fake = mkFake(t, "satk", [
+    `LOG='${log}'`,
+    `if [ "$1" = "--json" ] && [ "$2" = "simulink_tools" ]; then`,
+    `  printf '%s' '{"tools":[{"name":"model_check","title":"Check","description":"Check the model.","annotations":{"readOnlyHint":true,"idempotentHint":true},"inputSchema":{"type":"object","properties":{"model":{"type":"string","description":"model path"},"scope":{"type":"string","description":"root"},"checks":{"type":"string","description":"which"}},"required":["model","scope","checks"]}}],"signatures":{"model_check":{"function":"model_check","input":{"order":["model","scope","checks"]}}}}'`,
+    `  exit 0`,
+    `fi`,
+    `case "$*" in`,
+    `  *start_matlab_session*) echo '{"session_id":7,"response_text":"MATLAB session started (session_id: 7).","ver_output":"MATLAB Version: 26.2"}'; exit 0;;`,
+    `  *model_check*)`,
+    `    printf '%s\\n' "$@" >> "$LOG"`,
+    `    for a in "$@"; do [ "$a" = "--session" ] && { echo "checked ok"; exit 0; }; done`,
+    `    echo "no sessions running" 1>&2; exit 3;;`,
+    `esac`,
+    `exit 2`,
+  ].join("\n"));
+  writeLog("");
+  const tools = toolsWith(fake);
+  const t0 = tools.get("model_check");
+  assert.ok(t0, "dynamic SATK tool registered from simulink_tools output");
+  assert.equal(t0.parameters.properties.model.description, "model path");
+  assert.ok(t0.parameters.required.includes("model"), "required list carried through");
+  assert.equal(t0.parameters.properties.session_id.type, "integer");
+
+  const r1 = await t0.execute({ model: "m.slx", scope: "root", checks: "all", session_id: 1 }, { signal: undefined });
+  assert.equal(r1.text, "checked ok");
+  assert.equal(
+    readFileSync(log, "utf8").trim(),
+    ["model_check", "--session", "s1", "--model", "m.slx", "--scope", "root", "--checks", "all"].join("\n"),
+  );
+
+  // Lazy path: no session_id, fake reports exit 3 → implicit start (id 7) → retry targeted.
+  writeLog("");
+  const r2 = await t0.execute({ model: "m.slx", scope: "root", checks: "all" }, { signal: undefined });
+  assert.equal(r2.text, "checked ok");
+  const blocks = readFileSync(log, "utf8").trim().split("model_check\n");
+  assert.ok(blocks.at(-1).includes("--session\ns7\n"), "retry must target the lazily started session");
+
+  // Missing required argument is a tool error, not a silent MATLAB default.
+  await assert.rejects(() => t0.execute({ model: "m.slx", scope: "root" }, { signal: undefined }), /checks/);
+});
+
+test("fake without simulink_tools support registers exactly the MATLAB core 9", async (t) => {
+  const fake = mkFake(t, "nosatk", `case "$*" in *simulink_tools*) exit 2;; esac\nexit 0\n`);
+  const tools = toolsWith(fake);
+  assert.equal(tools.size, 9);
+  assert.ok(!tools.has("model_check"));
 });

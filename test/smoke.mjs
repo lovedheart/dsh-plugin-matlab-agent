@@ -20,6 +20,7 @@ const CFG = {
   matlabRoot: "",                    // CLI discovery / MATLAB_ROOT
   evalTimeoutMs: 180000,
   startTimeoutMs: 300000,
+  modelTimeoutMs: 300000,
   maxOutputBytes: 2000000,
 };
 
@@ -87,6 +88,33 @@ try {
   const listed = (await call("list_available_matlabs", {})).text;
   assert.match(listed, new RegExp(`s${id1}\\s+running`), "list must show s" + id1);
   assert.match(listed, new RegExp(`s${id2}\\s+running`), "list must show s" + id2);
+
+  // 5b. Simulink leg (only when the toolbox is installed): build a two-block
+  //     model through the session, then drive it with the registered SATK
+  //     tools — real proof the tools-file extension works headless.
+  if (tools.has("model_check")) {
+    const modelPath = join(AGENT_HOME, "satk_smoke.slx");
+    must(
+      await call("evaluate_matlab_code", {
+        code:
+          "new_system('satk_smoke'); add_block('simulink/Sources/Constant','satk_smoke/C'); " +
+          "add_block('simulink/Math Operations/Gain','satk_smoke/G'); add_line('satk_smoke','C/1','G/1'); " +
+          "save_system('satk_smoke','" + modelPath + "'); disp('model built')",
+        session_id: id1,
+      }),
+      "build satk model",
+    );
+    const mc = must(await call("model_check", { model: modelPath, scope: "root", checks: "all", session_id: id1 }), "model_check");
+    assert.match(mc.text, /status: (ok|warnings)/, "model_check must return a status: " + mc.text.slice(0, 200));
+    assert.match(mc.text, /checks_run/, "model_check must report the checks it ran");
+    const mr = must(await call("model_read", { model: modelPath, scope: "root", depth: "1", session_id: id1 }), "model_read");
+    assert.match(mr.text, /blocks:/, "model_read must enumerate blocks: " + mr.text.slice(0, 200));
+    assert.match(mr.text, /Gain/, "model_read must see the Gain block");
+    must(await call("evaluate_matlab_code", { code: "close all force", session_id: id1 }), "close satk model");
+    rmSync(modelPath, { force: true });
+  } else {
+    console.log("\n### simulink tools not registered — SATK leg skipped");
+  }
 
   // 6. Stop both, then the registry is empty of running sessions again.
   must(await call("stop_matlab_session", { session_id: id1 }), "stop s" + id1);
