@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MATLAB 工具（mat CLI）",
+    "description": "原生 MATLAB 代码工具（求值、静态检查、运行、测试、工具箱），并支持多个独立 MATLAB 会话（session_id）。由本地 mat CLI 驱动，无 MCP 进程；可并发运行多个 headless MATLAB，无需 shareMATLABSession。",
+    "detail": "docs/DETAIL.md"
+  }
+}

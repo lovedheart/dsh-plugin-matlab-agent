@@ -1,0 +1,23 @@
+# dsh-plugin-matlab-agent: native MATLAB tools backed by the local `mat` CLI.
+#
+# Mirrors the MATLAB MCP Core Server v0.15.0 tool surface (plus its multi-session
+# session_id model) as native DSH tools, so no stdio MCP process and no resident
+# MCP schemas sit in the prompt. Each call shells out to the `mat` binary, which
+# launches and owns its own headless MATLABs — no shareMATLABSession / attach.
+
+- insert:
+    - id: tool-matlab-agent
+      name: 'dsh-plugin-matlab-agent'
+      config:
+        # Path of the mat binary (build: make -C ~/matlab-agent build).
+        # A leading ~ expands to the home directory; adjust if mat lives elsewhere.
+        binPath: '~/matlab-agent/bin/mat'
+        # MATLAB_AGENT_HOME (registry + per-session cert/log dir). Empty = CLI default (~/.matlab-agent).
+        agentHome: ''
+        # MATLAB_ROOT fallback when a call omits matlab_root. Empty = CLI discovery.
+        matlabRoot: ''
+        # Wall-clock budget (ms) for a normal call, and for a cold session start.
+        evalTimeoutMs: 120000
+        startTimeoutMs: 300000
+        # Truncate a single tool's captured output at this many bytes.
+        maxOutputBytes: 2000000

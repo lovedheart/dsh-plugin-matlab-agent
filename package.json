@@ -1,0 +1,42 @@
+{
+  "name": "dsh-plugin-matlab-agent",
+  "description": "Native MATLAB tools for DeepSeek Harness: the MATLAB MCP Core Server surface (evaluate/check/run/start/stop sessions) exposed as native tools on top of the local mat CLI — no MCP client, no resident MCP schemas.",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "keywords": ["deepseek-harness", "dsh-plugin", "matlab", "cli"],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2 <0.3"
+  },
+  "scripts": {
+    "test": "node --test --test-force-exit test/*.test.mjs",
+    "smoke": "node test/smoke.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.1",
+    "@deepseek-ai/dsh-system-prompt": ">=0.1.1-rc.1",
+    "@deepseek-ai/dsh-tools": ">=0.1.1-rc.1",
+    "@deepseek-ai/schemastery": ">=3.18.1"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MATLAB tools (mat CLI)",
+    "description": "Native MATLAB code tools (evaluate, check, run, test, toolboxes) plus independent MATLAB sessions with a session_id — backed by the local mat CLI, no MCP process. Multiple concurrent MATLABs run headless with no shareMATLABSession.",
+    "detail": "docs/DETAIL.md"
+  }
+}

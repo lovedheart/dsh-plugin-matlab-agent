@@ -1,0 +1,229 @@
+// Behavioral tests around runMat/sanitize/start-lazily using fake mat scripts
+// (sh or node) — no MATLAB needed, safe under `npm test`. Covers: secret
+// redaction on failure payloads, the byte cap's append-only + code-point
+// granularity + cross-stream accounting, group-kill of NON-LEADER children,
+// timeout branches (killed vs already-exited-with-held-pipe), post-spawn
+// abort, spawn error, the start-failure shapes, and what the lazy startSession
+// actually emits (clamped --timeout, and NO --matlab_root flag).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, writeFileSync, chmodSync, rmSync, readFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { apply } from "../index.js";
+
+const mkFake = (t, name, body, shebang = "#!/bin/sh") => {
+  const fake = join(tmpdir(), `fake-mat-${process.pid}-${name}`);
+  writeFileSync(fake, `${shebang}\n${body}`);
+  chmodSync(fake, 0o755);
+  t.after(() => rmSync(fake, { force: true }));
+  return fake;
+};
+
+const mkPidFile = (t, name) => {
+  const pf = join(tmpdir(), `fake-mat-${process.pid}-${name}.pid`);
+  rmSync(pf, { force: true });
+  t.after(() => {
+    if (existsSync(pf)) {
+      // Guard the pid: a partial/empty pid file would make Number() a 0 or
+      // NaN, and process.kill(0, SIGKILL) signals the whole group — the test
+      // runner itself.
+      const pid = Number(readFileSync(pf, "utf8").trim());
+      if (Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+    }
+    rmSync(pf, { force: true });
+  });
+  return pf;
+};
+
+const toolsWith = (binPath, over = {}) => {
+  const tools = new Map();
+  apply(
+    { tools: { register: (x) => tools.set(x.name, x) }, systemPrompt: { section: () => {} } },
+    { binPath, agentHome: "", matlabRoot: "", evalTimeoutMs: 5000, startTimeoutMs: 5000, maxOutputBytes: 5000, ...over },
+  );
+  return tools;
+};
+
+const waitGone = async (pid) => {
+  for (let i = 0; i < 40 && existsSync(`/proc/${pid}`); i++) await new Promise((r) => setTimeout(r, 50));
+  return !existsSync(`/proc/${pid}`);
+};
+
+test("failure payloads are sanitized (apiKey/certs/session dirs)", async (t) => {
+  const fake = mkFake(t, "secrets",
+    `echo 'connector apiKey=deadbeef1234 cert: ${homedir()}/.matlab-agent/sessions/s1/agent.pem' 1>&2\n` +
+      "echo 'Authorization: Bearer eyJhbGciOi.abc-_123 and token = hunter2' 1>&2\n" +
+      'echo \'token = "quoted secret value"\' 1>&2\n' +
+      "echo 'MATLAB error: Undefined function for input arguments.' 1>&2\n" +
+      "exit 1\n",
+  );
+  const r = await toolsWith(fake).get("list_available_matlabs").execute({}, { signal: undefined });
+  assert.match(r.note, /mat exited 1/);
+  assert.doesNotMatch(r.note + r.text, /deadbeef1234|hunter2|quoted secret value|eyJh|agent\.pem|\.matlab-agent/,
+    "secrets must not reach the model");
+  assert.match(r.note, /Undefined function/, "diagnostic text must survive sanitizing");
+});
+
+test("timeout group-kills a NON-LEADER child (not just the spawned shell)", async (t) => {
+  if (!existsSync("/proc/self")) return t.skip("/proc not available on this OS");
+  const pf = mkPidFile(t, "gkill");
+  // sleep runs as a CHILD of the fake mat: a plain child.kill() of the leader
+  // would leave it alive, so only a real group kill passes this test.
+  const fake = mkFake(t, "gkill", `sleep 30 &\necho $! >"${pf}"\nwait\n`);
+  await assert.rejects(
+    toolsWith(fake).get("list_available_matlabs").execute({}, { signal: undefined }),
+    /timed out after 5000ms \(killed\)\./, // pin the KILLED branch wording
+  );
+  const pid = Number(readFileSync(pf, "utf8").trim());
+  assert.ok(await waitGone(pid), `group-kill must have reaped non-leader pid ${pid} (sleep)`);
+});
+
+test("timeout with ALREADY-EXITED child resolves with the captured output", async (t) => {
+  // mat exited 0 but a backgrounded child still holds the stdout write end —
+  // exactly mat's detached-MATLAB situation. close cannot arrive, so the
+  // timer must resolve with what completed, not discard a successful call.
+  const pf = mkPidFile(t, "held");
+  const fake = mkFake(t, "held", `echo done\n( sleep 30 ) &\necho $! >"${pf}"\nexit 0\n`);
+  const r = await toolsWith(fake).get("evaluate_matlab_code")
+    .execute({ code: "disp(1)", session_id: 1 }, { signal: undefined });
+  assert.equal(r.text, "done", "exited child's output must resolve, not time out: " + JSON.stringify(r));
+});
+
+test("abort AFTER spawn rejects and reaps the group", async (t) => {
+  if (!existsSync("/proc/self")) return t.skip("/proc not available on this OS");
+  const pf = mkPidFile(t, "abort");
+  const fake = mkFake(t, "abort", `echo $$ >"${pf}"\nexec sleep 30\n`);
+  const ac = new AbortController();
+  const p = toolsWith(fake).get("list_available_matlabs").execute({}, { signal: ac.signal });
+  // Abort only once the fake has recorded its pid: a fixed 150 ms delay races
+  // a slow shell and can abort before the file exists.
+  for (let i = 0; i < 40 && !existsSync(pf); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(existsSync(pf), "fake mat recorded its pid before the abort");
+  ac.abort();
+  await assert.rejects(p, /aborted/);
+  const pid = Number(readFileSync(pf, "utf8").trim());
+  assert.ok(await waitGone(pid), `abort must have reaped pid ${pid}`);
+});
+
+test("abort before spawn rejects without spawning", async () => {
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    toolsWith("/bin/true").get("list_available_matlabs").execute({}, { signal: ac.signal }),
+    /aborted/,
+  );
+});
+
+test("missing bin rejects with the build hint (error event path)", async () => {
+  await assert.rejects(
+    toolsWith("/definitely/not/here/mat").get("list_available_matlabs").execute({}, { signal: undefined }),
+    /Failed to run .*Build it with: make -C ~\/matlab-agent build/,
+  );
+});
+
+test("output cap is append-only across BOTH streams", async (t) => {
+  // cap 1536: 1024 stdout bytes, then 300 ms later 1024 stderr bytes, exit 1.
+  // Node fake (not sh) so the write order is deterministic — no $(seq)/
+  // fractional-sleep portability race. Combined byte budget ⇒ 1024 A kept +
+  // 512 B kept ⇒ cross-stream `used` accounting AND the failure-path
+  // truncation marker are both pinned.
+  const fake = mkFake(t, "xcap",
+    'process.stdout.write("A".repeat(1024));\n' +
+    'setTimeout(() => { process.stderr.write("B".repeat(1024)); process.exit(1); }, 300);\n',
+    "#!/usr/bin/env node");
+  const r = await toolsWith(fake, { maxOutputBytes: 1536 })
+    .get("evaluate_matlab_code").execute({ code: "x", session_id: 1 }, { signal: undefined });
+  assert.equal(r.text, "A".repeat(1024), "stdout must be kept whole");
+  assert.match(r.note, new RegExp("B{512}(?!B)"), "stderr kept must be exactly the remaining budget");
+  assert.doesNotMatch(r.note, /B{513}/, "combined budget must stop at maxOutputBytes");
+  assert.match(r.note, /\[output truncated at 1536 bytes\]/, "a capped failure must say so");
+});
+
+test("output cap never splits a code point (astral-safe)", async (t) => {
+  // 1022 ASCII bytes then emoji (4 bytes each) under a 1024 cap, same chunk.
+  // The code-point trim loop must stop at 1022 bytes — never emit a lone
+  // surrogate — where a byte-granular slice would.
+  const fake = mkFake(t, "astral",
+    'process.stdout.write("A".repeat(1022) + "\\u{1F600}".repeat(5));\n',
+    "#!/usr/bin/env node");
+  const r = await toolsWith(fake, { maxOutputBytes: 1024 })
+    .get("evaluate_matlab_code").execute({ code: "x", session_id: 1 }, { signal: undefined });
+  assert.equal(Buffer.byteLength(r.text, "utf8"), 1022, "cap must be hit exactly at a code-point boundary");
+  assert.doesNotMatch(r.text, /[\uD800-\uDFFF]/, "no split surrogates may reach the model");
+  assert.match(r.note || "", /output truncated/, "truncation must be reported");
+});
+
+test("timeout tail sanitizes BEFORE the 2000-char cut (no straddling leak)", async (t) => {
+  // Node fake: prints `token = ` + 3000 S, then lives on. The timeout tail
+  // takes the LAST 2000 chars — if the raw slice came first, the tail would
+  // be an anchor-less 2000-S fragment that the regex cannot redact.
+  const fake = mkFake(t, "straddle",
+    'process.stdout.write("token = " + "S".repeat(3000));\nsetTimeout(() => {}, 30000);\n',
+    "#!/usr/bin/env node");
+  await assert.rejects(
+    toolsWith(fake).get("evaluate_matlab_code").execute({ code: "x", session_id: 1 }, { signal: undefined }),
+    (err) => {
+      assert.match(err.message, /timed out after 5000ms \(killed\)\./);
+      assert.doesNotMatch(err.message, /S{50,}/, "raw secret fragment must not survive the tail cut");
+      assert.match(err.message, /\[redacted\]/, "the anchored secret must be redacted in the tail");
+      return true;
+    },
+  );
+});
+
+test("start with unparseable or id-less output surfaces a failure, not fake success", async (t) => {
+  // exit 0 + garbage JSON: must NOT look like a clean start.
+  const garbage = mkFake(t, "garbage", "echo 'MATLAB session started, definitely not json' && exit 0\n");
+  const r1 = await toolsWith(garbage).get("start_matlab_session").execute({}, { signal: undefined });
+  assert.match(r1.note, /non-JSON/, "unparseable start output must error: " + r1.note);
+  assert.match(r1.note, /unreferenced.*list_available_matlabs/, "unparseable start must also warn about the possible orphan");
+
+  // valid JSON but no integer session_id: started-but-unaddressable = failure.
+  const noId = mkFake(t, "noid", `echo '{"response_text":"MATLAB session started.","ver_output":"MATLAB Version: 9"}' && exit 0\n`);
+  const r2 = await toolsWith(noId).get("start_matlab_session").execute({}, { signal: undefined });
+  assert.equal(r2.text, "", "no success text without an id");
+  assert.match(r2.note, /session id.*list_available_matlabs/is, "orphan must be surfaced loudly");
+  assert.equal(r2.session_id, undefined, "no session_id on failure");
+});
+
+test("truncated --json output blames the maxOutputBytes cap, not the CLI version", async (t) => {
+  // Valid JSON cut mid-string by a tiny cap: the note must point at the cap
+  // (the actionable fix), never misdiagnose a "newer mat CLI".
+  const fake = mkFake(t, "tjson",
+    'process.stdout.write(JSON.stringify({ session_id: 7, response_text: "MATLAB session started.", pad: "x".repeat(4000) }));\n',
+    "#!/usr/bin/env node");
+  const r = await toolsWith(fake, { maxOutputBytes: 1024 })
+    .get("start_matlab_session").execute({}, { signal: undefined });
+  assert.match(r.note, /maxOutputBytes cap/, "truncated JSON must name the cap: " + r.note);
+  assert.doesNotMatch(r.note, /mat CLI version/, "must not misdiagnose the CLI");
+});
+
+test("lazy start emits clamped --timeout, NO --matlab_root flag, then retries", async (t) => {
+  const af = join(tmpdir(), `fake-mat-${process.pid}-lazy.argv`);
+  rmSync(af, { force: true });
+  t.after(() => rmSync(af, { force: true }));
+  // exit 3 for an unscoped eval (no session), answer a scoped eval, record the
+  // full argv of the lazy start call.
+  const fake = mkFake(t, "lazy",
+    'case " $* " in\n' +
+    '  *" start_matlab_session "*)\n' +
+    '    echo "$*" >' + af + "\n" +
+    `    echo '{"session_id":1,"response_text":"MATLAB session started.","ver_output":"MATLAB Version: 9.9"}'\n` +
+    "    exit 0;;\n" +
+    '  *" evaluate_matlab_code "*--session*) echo 42; exit 0;;\n' +
+    '  *" evaluate_matlab_code "*) echo "no running sessions" 1>&2; exit 3;;\n' +
+    "esac\nexit 2\n",
+  );
+  const r = await toolsWith(fake).get("evaluate_matlab_code").execute({ code: "disp(6*7)" }, { signal: undefined });
+  assert.match(r.text, /42/, "lazy path must retry the eval on the new session");
+  const argv = readFileSync(af, "utf8");
+  // startTimeoutMs 5000 ⇒ clamped --timeout 5 (never the old dead 30 s floor).
+  assert.match(argv, /--timeout 5(\s|$)/, "lazy start must clamp --timeout to the start budget: " + argv);
+  // The flag outranks a user-exported MATLAB_ROOT in mat — it must NEVER appear.
+  assert.doesNotMatch(argv, /--matlab_root/, "lazy start must rely on MATLAB_ROOT env, not the flag: " + argv);
+});
