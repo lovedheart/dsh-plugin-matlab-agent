@@ -479,28 +479,39 @@ function discoverSimulinkTools(cfg) {
     const sig = (parsed.signatures || {})[def && def.name];
     const props = def && def.inputSchema && def.inputSchema.properties;
     if (!sig || !props) continue;
+    // A corrupt tools.json (missing/typed-wrong order, junk name, non-array
+    // required) must degrade to "skip this tool", never crash plugin load:
+    // these throws would land in apply(), outside any try/catch.
+    if (typeof def.name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(def.name)) continue;
+    if (def.name in TOOL_SPECS || out.some((e) => e.name === def.name)) continue;
+    const order = sig.input && sig.input.order;
+    if (!Array.isArray(order) || !order.every((k) => typeof k === "string")) continue;
+    const required = Array.isArray(def.inputSchema.required) ? def.inputSchema.required : [];
     const parameters = {};
     let usable = true;
-    for (const key of sig.input.order) {
+    for (const key of order) {
       const p = props[key];
       if (!p) {
         usable = false;
         break;
       }
-      // session_id is OUR session selector; a real arg of that name would collide.
-      if (key === "session_id") {
+      // session_id is OUR session selector and "session" is the CLI's own
+      // --session flag; either as a tool arg would collide (pflag panics on
+      // redefined flags, and last-wins would let a tool arg steer sessions).
+      if (key === "session_id" || key === "session") {
         usable = false;
         break;
       }
-      parameters[key] = { type: p.type || "string", description: p.description || "", required: (def.inputSchema.required || []).includes(key) };
+      // defineTool's strict compiler rejects `required: false` — declare
+      // required only when true, same dense-field convention as results.
+      parameters[key] = { type: p.type || "string", description: p.description || "" };
+      if (required.includes(key)) parameters[key].required = true;
     }
     if (!usable) continue;
-    const ann = def.annotations || {};
     out.push({
       name: def.name,
       spec: { description: def.description || def.title || def.name, parameters },
       signature: sig,
-      readOnly: ann.readOnlyHint === true && ann.idempotentHint !== false,
     });
   }
   return out;
@@ -593,12 +604,9 @@ async function runTool(cfg, tool, args, exec, satkEntry) {
   const jsonTool = tool === "start_matlab_session" || tool === "list_available_matlabs";
   // Inner budgets; the host budget (toolBudgetMs) carries an extra margin on
   // top so our own kill message, not a bare host abort, explains a timeout.
-  const budget =
-    tool === "start_matlab_session"
-      ? cfg.startTimeoutMs + START_GRACE_MS
-      : satkEntry
-        ? cfg.modelTimeoutMs
-        : cfg.evalTimeoutMs;
+  let budget = cfg.evalTimeoutMs;
+  if (tool === "start_matlab_session") budget = cfg.startTimeoutMs + START_GRACE_MS;
+  else if (satkEntry) budget = cfg.modelTimeoutMs;
 
   const invoke = async (a) => {
     const argv = satkEntry
@@ -704,7 +712,9 @@ function apply(ctx, config) {
   const simulink = discoverSimulinkTools(cfg);
 
   const satkNote = simulink.length
-    ? " When the Simulink Agentic Toolkit toolbox is installed, its model_* tools (model_overview, model_read, model_edit, model_check, model_read_diagnostics, model_test, model_query_params, model_resolve_params, model_scan) operate on models in those sessions: read before editing, model_check after every edit, model_test to verify; they share the dedicated model tool timeout."
+    ? " The installed Simulink Agentic Toolkit adds these tools for models in those sessions (" +
+      simulink.map((e) => e.name).join(", ") +
+      "): read before editing, model_check after every edit, model_test to verify; they get a dedicated model timeout."
     : " Simulink model tools are not installed on this box (Simulink Agentic Toolkit absent): MATLAB work only.";
   ctx.systemPrompt.section({
     name: "tool:matlab",
@@ -742,7 +752,11 @@ function apply(ctx, config) {
         description: entry.spec.description,
         parameters,
         output: { schema: OUT_SCHEMA, render: renderOut },
-        timeoutMs: cfg.modelTimeoutMs + ABORT_GRACE_MS,
+        // satk tools lazy-start exactly like the DEFAULT_SESSION_TOOLS, so
+        // the host budget mirrors their formula: one (fast, exit-3) probe +
+        // cold boot with its grace + the real model call. A bare
+        // modelTimeoutMs here would let the host SIGKILL mid-boot.
+        timeoutMs: cfg.modelTimeoutMs + cfg.startTimeoutMs + START_GRACE_MS + ABORT_GRACE_MS,
         // Same rule as the core tools: without session_id a call may lazy-start
         // a MATLAB, which mutates shared session state.
         isConcurrencySafe: (a) => !!a.session_id,

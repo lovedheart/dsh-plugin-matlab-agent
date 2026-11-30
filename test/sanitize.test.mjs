@@ -269,6 +269,10 @@ test("Simulink tools register dynamically and route argv through the CLI", async
   const tools = toolsWith(fake);
   const t0 = tools.get("model_check");
   assert.ok(t0, "dynamic SATK tool registered from simulink_tools output");
+  // Host budget must cover the lazy path like the core default-session
+  // tools: cold boot (with start grace) + the model call — a bare
+  // modelTimeoutMs would let the host SIGKILL mid-boot.
+  assert.equal(t0.timeoutMs, 5000 + 5000 + 15000 + 5000, "satk timeoutMs = model + start + 15s grace + 5s abort");
   assert.equal(t0.parameters.properties.model.description, "model path");
   assert.ok(t0.parameters.required.includes("model"), "required list carried through");
   assert.equal(t0.parameters.properties.session_id.type, "integer");
@@ -296,4 +300,43 @@ test("fake without simulink_tools support registers exactly the MATLAB core 9", 
   const tools = toolsWith(fake);
   assert.equal(tools.size, 9);
   assert.ok(!tools.has("model_check"));
+});
+
+test("corrupt or colliding simulink_tools entries degrade to skip, never a crash", async (t) => {
+  // The load boundary must survive a malformed/colliding tools.json: a throw
+  // inside discoverSimulinkTools lands in apply() with no catcher and would
+  // fail the whole plugin, not just the extension.
+  const payload = JSON.stringify({
+    tools: [
+      { name: "null_order", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } } } },
+      { name: "bad-order", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } } } },
+      { name: "1nvalid", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } } } },
+      { name: "evaluate_matlab_code", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } } } },
+      { name: "needs_session", title: "t", description: "d", inputSchema: { properties: { session: { type: "string" } } } },
+      { name: "required_not_array", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } }, required: "x" } },
+      { name: "good_tool", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } }, required: ["x"] } },
+    ],
+    signatures: {
+      null_order: { function: "f", input: {} },
+      "bad-order": { function: "f", input: { order: "x" } },
+      "1nvalid": { function: "f", input: { order: ["x"] } },
+      evaluate_matlab_code: { function: "f", input: { order: ["x"] } },
+      needs_session: { function: "f", input: { order: ["session"] } },
+      required_not_array: { function: "f", input: { order: ["x"] } },
+      good_tool: { function: "good_tool", input: { order: ["x"] } },
+    },
+  });
+  const fake = mkFake(t, "satk-corrupt", `printf '%s' '${payload.replace(/'/g, `'\\''`)}'`);
+  const tools = toolsWith(fake);
+  assert.ok(tools.has("good_tool"), "well-formed tool still registers");
+  // A corrupt `required` list degrades to "all optional" (the CLI rejects
+  // missing ordered args anyway) — registering is better than losing the tool.
+  assert.ok(tools.has("required_not_array"), "corrupt required list still registers");
+  assert.equal(tools.get("required_not_array").parameters.required?.length ?? 0, 0);
+  for (const junk of ["null_order", "bad-order", "1nvalid", "needs_session"]) {
+    assert.ok(!tools.has(junk), `${junk} must be skipped`);
+  }
+  // Collision with a core tool keeps the CORE definition (its argv builder),
+  // never the extension's.
+  assert.match(tools.get("evaluate_matlab_code").description, /Evaluate a string of MATLAB code/);
 });

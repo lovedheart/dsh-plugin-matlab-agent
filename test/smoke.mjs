@@ -92,7 +92,7 @@ try {
   // 5b. Simulink leg (only when the toolbox is installed): build a two-block
   //     model through the session, then drive it with the registered SATK
   //     tools — real proof the tools-file extension works headless.
-  if (tools.has("model_check")) {
+  if (["model_check", "model_read"].every((n) => tools.has(n))) {
     const modelPath = join(AGENT_HOME, "satk_smoke.slx");
     must(
       await call("evaluate_matlab_code", {
