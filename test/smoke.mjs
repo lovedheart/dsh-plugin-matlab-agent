@@ -92,7 +92,10 @@ try {
   // 5b. Simulink leg (only when the toolbox is installed): build a two-block
   //     model through the session, then drive it with the registered SATK
   //     tools — real proof the tools-file extension works headless.
-  if (["model_check", "model_read"].every((n) => tools.has(n))) {
+  // Gate on ANY model_* tool so a half-registered extension fails loudly
+  // here instead of silently skipping the leg.
+  if ([...tools.keys()].some((n) => n.startsWith("model_"))) {
+    assert.ok(tools.has("model_check") && tools.has("model_read"), "SATK registered but a leg tool is missing: " + [...tools.keys()].filter((n) => n.startsWith("model_")).join(","));
     const modelPath = join(AGENT_HOME, "satk_smoke.slx");
     must(
       await call("evaluate_matlab_code", {

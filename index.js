@@ -22,7 +22,7 @@ import { isAbsolute, resolve as resolvePath, sep } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 
-export { apply, argvFor, argvForSatk, Config, inject, name };
+export { apply, argvFor, argvForSatk, Config, inject, name, START_GRACE_MS, ABORT_GRACE_MS };
 
 const name = "tool-matlab-agent";
 const inject = ["tools", "systemPrompt"];
@@ -450,6 +450,11 @@ const TOOL_SPECS = {
 
 // ---------------------------------------------------------------- simulink --
 
+// Names we let reach defineTool / argv[0] / pflag; the four types are what
+// the CLI assembler understands (tools.json properties are typed there).
+const SATK_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SATK_PARAM_TYPES = new Set(["string", "number", "integer", "boolean"]);
+
 /**
  * Upstream ships the Simulink tools as a tools-file extension: a JSON pair of
  * {tools: MCP definitions, signatures: {function, input.order}} resolved by
@@ -478,40 +483,48 @@ function discoverSimulinkTools(cfg) {
   for (const def of parsed.tools) {
     const sig = (parsed.signatures || {})[def && def.name];
     const props = def && def.inputSchema && def.inputSchema.properties;
-    if (!sig || !props) continue;
-    // A corrupt tools.json (missing/typed-wrong order, junk name, non-array
-    // required) must degrade to "skip this tool", never crash plugin load:
-    // these throws would land in apply(), outside any try/catch.
-    if (typeof def.name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(def.name)) continue;
-    if (def.name in TOOL_SPECS || out.some((e) => e.name === def.name)) continue;
-    const order = sig.input && sig.input.order;
-    if (!Array.isArray(order) || !order.every((k) => typeof k === "string")) continue;
+    if (!sig || !props || typeof props !== "object") continue;
+    // A corrupt tools.json (junk name, inherited-member reads, missing or
+    // typed-wrong order, non-array required, out-of-tree schema type) must
+    // degrade to "skip this tool", never crash plugin load: a throw here
+    // lands in apply() with no catcher and takes down the WHOLE plugin.
+    // The type allowlist is the load-bearing one: `type` survives the CLI's
+    // typed round-trip as a plain string, and defineTool's strict compiler
+    // throws on "object"/"int64"/"String"/…
+    if (typeof def.name !== "string" || !SATK_NAME_RE.test(def.name)) continue;
+    if (Object.hasOwn(TOOL_SPECS, def.name) || out.some((e) => e.name === def.name)) continue;
+    const rawOrder = sig.input && sig.input.order;
+    if (!Array.isArray(rawOrder) || !rawOrder.every((k) => typeof k === "string" && SATK_NAME_RE.test(k))) continue;
+    // session_id is OUR session selector, session is the CLI's own --session
+    // flag (pflag redefinition panics; last-wins would hijack the session),
+    // and __proto__ would pollute the parameters object. Duplicates in the
+    // order would panic the CLI's pflag registration.
+    const order = [...new Set(rawOrder)];
+    if (order.some((k) => k === "session_id" || k === "session" || k === "__proto__")) continue;
     const required = Array.isArray(def.inputSchema.required) ? def.inputSchema.required : [];
     const parameters = {};
     let usable = true;
     for (const key of order) {
+      if (!Object.hasOwn(props, key)) {
+        usable = false; // constructor/toString on the chain are not real params
+        break;
+      }
       const p = props[key];
-      if (!p) {
+      const type = p.type === undefined || p.type === null || p.type === "" ? "string" : p.type;
+      if (!SATK_PARAM_TYPES.has(type)) {
         usable = false;
         break;
       }
-      // session_id is OUR session selector and "session" is the CLI's own
-      // --session flag; either as a tool arg would collide (pflag panics on
-      // redefined flags, and last-wins would let a tool arg steer sessions).
-      if (key === "session_id" || key === "session") {
-        usable = false;
-        break;
-      }
-      // defineTool's strict compiler rejects `required: false` — declare
-      // required only when true, same dense-field convention as results.
-      parameters[key] = { type: p.type || "string", description: p.description || "" };
+      // defineTool's strict compiler rejects required:false — declare it
+      // only when true, same dense-field convention as tool results.
+      parameters[key] = { type, description: typeof p.description === "string" ? p.description : "" };
       if (required.includes(key)) parameters[key].required = true;
     }
     if (!usable) continue;
     out.push({
       name: def.name,
-      spec: { description: def.description || def.title || def.name, parameters },
-      signature: sig,
+      spec: { description: typeof def.description === "string" && def.description ? def.description : def.name, parameters },
+      signature: { function: typeof sig.function === "string" && sig.function ? sig.function : def.name, input: { order } },
     });
   }
   return out;
@@ -753,10 +766,11 @@ function apply(ctx, config) {
         parameters,
         output: { schema: OUT_SCHEMA, render: renderOut },
         // satk tools lazy-start exactly like the DEFAULT_SESSION_TOOLS, so
-        // the host budget mirrors their formula: one (fast, exit-3) probe +
-        // cold boot with its grace + the real model call. A bare
-        // modelTimeoutMs here would let the host SIGKILL mid-boot.
-        timeoutMs: cfg.modelTimeoutMs + cfg.startTimeoutMs + START_GRACE_MS + ABORT_GRACE_MS,
+        // the host budget mirrors toolBudgetMs's shape: the exit-3 probe
+        // attempt (its own modelTimeoutMs timer) + cold boot with its grace
+        // + the real retry call. A single modelTimeoutMs here would let the
+        // host SIGKILL a slow probe mid-boot.
+        timeoutMs: 2 * cfg.modelTimeoutMs + cfg.startTimeoutMs + START_GRACE_MS + ABORT_GRACE_MS,
         // Same rule as the core tools: without session_id a call may lazy-start
         // a MATLAB, which mutates shared session state.
         isConcurrencySafe: (a) => !!a.session_id,

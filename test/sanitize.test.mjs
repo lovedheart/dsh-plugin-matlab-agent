@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { existsSync, writeFileSync, chmodSync, rmSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { apply } from "../index.js";
+import { apply, START_GRACE_MS, ABORT_GRACE_MS } from "../index.js";
 
 const mkFake = (t, name, body, shebang = "#!/bin/sh") => {
   const fake = join(tmpdir(), `fake-mat-${process.pid}-${name}`);
@@ -270,9 +270,9 @@ test("Simulink tools register dynamically and route argv through the CLI", async
   const t0 = tools.get("model_check");
   assert.ok(t0, "dynamic SATK tool registered from simulink_tools output");
   // Host budget must cover the lazy path like the core default-session
-  // tools: cold boot (with start grace) + the model call — a bare
-  // modelTimeoutMs would let the host SIGKILL mid-boot.
-  assert.equal(t0.timeoutMs, 5000 + 5000 + 15000 + 5000, "satk timeoutMs = model + start + 15s grace + 5s abort");
+  // tools: probe attempt + cold boot (with start grace) + model retry
+  // (see toolBudgetMs) — asserted against the same constants, not literals.
+  assert.equal(t0.timeoutMs, 2 * 5000 + 5000 + START_GRACE_MS + ABORT_GRACE_MS, "satk timeoutMs = 2*model + start + graces");
   assert.equal(t0.parameters.properties.model.description, "model path");
   assert.ok(t0.parameters.required.includes("model"), "required list carried through");
   assert.equal(t0.parameters.properties.session_id.type, "integer");
@@ -310,19 +310,33 @@ test("corrupt or colliding simulink_tools entries degrade to skip, never a crash
     tools: [
       { name: "null_order", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } } } },
       { name: "bad-order", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } } } },
+      { name: "bad_order", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } } } },
       { name: "1nvalid", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } } } },
       { name: "evaluate_matlab_code", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } } } },
       { name: "needs_session", title: "t", description: "d", inputSchema: { properties: { session: { type: "string" } } } },
+      { name: "needs_proto", title: "t", description: "d", inputSchema: { properties: { __proto__: { type: "string" } } } },
+      { name: "obj_type", title: "t", description: "d", inputSchema: { properties: { x: { type: "object" } } } },
+      { name: "int64_type", title: "t", description: "d", inputSchema: { properties: { x: { type: "int64" } } } },
+      { name: "phantom_param", title: "t", description: "d", inputSchema: { properties: {} } },
+      { name: "dup_order", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } } } },
       { name: "required_not_array", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } }, required: "x" } },
+      { name: "constructor", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } } } },
       { name: "good_tool", title: "t", description: "d", inputSchema: { properties: { x: { type: "string" } }, required: ["x"] } },
     ],
     signatures: {
       null_order: { function: "f", input: {} },
-      "bad-order": { function: "f", input: { order: "x" } },
+      "bad-order": { function: "f", input: { order: ["x"] } },
+      bad_order: { function: "f", input: { order: "x" } },
       "1nvalid": { function: "f", input: { order: ["x"] } },
       evaluate_matlab_code: { function: "f", input: { order: ["x"] } },
       needs_session: { function: "f", input: { order: ["session"] } },
+      needs_proto: { function: "f", input: { order: ["__proto__"] } },
+      obj_type: { function: "f", input: { order: ["x"] } },
+      int64_type: { function: "f", input: { order: ["x"] } },
+      phantom_param: { function: "f", input: { order: ["toString"] } },
+      dup_order: { function: "f", input: { order: ["x", "x"] } },
       required_not_array: { function: "f", input: { order: ["x"] } },
+      constructor: { function: "f", input: { order: ["x"] } },
       good_tool: { function: "good_tool", input: { order: ["x"] } },
     },
   });
@@ -333,7 +347,12 @@ test("corrupt or colliding simulink_tools entries degrade to skip, never a crash
   // missing ordered args anyway) — registering is better than losing the tool.
   assert.ok(tools.has("required_not_array"), "corrupt required list still registers");
   assert.equal(tools.get("required_not_array").parameters.required?.length ?? 0, 0);
-  for (const junk of ["null_order", "bad-order", "1nvalid", "needs_session"]) {
+  // Names that only exist on Object.prototype are ordinary tools now that the
+  // collision gate uses hasOwn — silent dropping was the round-8 finding.
+  assert.ok(tools.has("constructor"), "prototype-named tool judged on its own shape");
+  // Duplicate order keys dedup rather than panic pflag at dispatch.
+  assert.equal(tools.get("dup_order").parameters.required?.length ?? 0, 0);
+  for (const junk of ["null_order", "bad-order", "bad_order", "1nvalid", "needs_session", "needs_proto", "obj_type", "int64_type", "phantom_param"]) {
     assert.ok(!tools.has(junk), `${junk} must be skipped`);
   }
   // Collision with a core tool keeps the CORE definition (its argv builder),
