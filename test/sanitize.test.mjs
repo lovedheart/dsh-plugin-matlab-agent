@@ -176,6 +176,24 @@ test("timeout tail sanitizes BEFORE the 2000-char cut (no straddling leak)", asy
   );
 });
 
+test("tool results must be dense: no undefined-valued own properties", async (t) => {
+  // The host snapshots every tool return through strict lossless-JSON rules
+  // that REJECT undefined values (walkJsonValue in dsh-util-values) — a
+  // `{ text, note: undefined }` shape fails as "value is not lossless JSON"
+  // in the live harness even though direct execute() never notices.
+  const ok = mkFake(t, "dense", "echo 'ans = 42'\nexit 0\n");
+  const r = await toolsWith(ok).get("evaluate_matlab_code").execute({ code: "disp(6*7)", session_id: 1 }, { signal: undefined });
+  assert.equal(r.text, "ans = 42");
+  for (const tool of ["evaluate_matlab_code", "list_available_matlabs", "stop_matlab_session"]) {
+    const res = await toolsWith(ok).get(tool).execute(tool === "stop_matlab_session" ? { session_id: 1 } : {}, { signal: undefined }).catch((e) => e);
+    assert.ok(!(res instanceof Error) || res.message, tool);
+    if (res instanceof Error) continue;
+    for (const [k, v] of Object.entries(res)) {
+      assert.notEqual(v, undefined, `${tool}: result.${k} must never be undefined`);
+    }
+  }
+});
+
 test("start with unparseable or id-less output surfaces a failure, not fake success", async (t) => {
   // exit 0 + garbage JSON: must NOT look like a clean start.
   const garbage = mkFake(t, "garbage", "echo 'MATLAB session started, definitely not json' && exit 0\n");

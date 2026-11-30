@@ -572,12 +572,15 @@ async function runTool(cfg, tool, args, exec) {
             (verLine ? "\n" + verLine.trim() : ""),
         };
       }
-      return {
+      const ok = {
         // No raw-stdout passthrough beyond the known fields: they can carry connector apiKey / cert paths.
         text: parsed.response_text || "MATLAB session started (session_id: " + parsed.session_id + ").",
         session_id: parsed.session_id,
-        note: verLine ? verLine.trim() : undefined,
       };
+      // The host snapshots tool output with strict lossless-JSON rules that
+      // REJECT undefined-valued properties: attach optional fields only when set.
+      if (verLine) ok.note = verLine.trim();
+      return ok;
     }
     // list_available_matlabs: keep only actionable fields — never expose the
     // per-session connector apiKey, cert path, or working/session dir.
@@ -601,7 +604,9 @@ async function runTool(cfg, tool, args, exec) {
         + (res.truncated ? " [output truncated at " + cfg.maxOutputBytes + " bytes]" : ""),
     };
   }
-  return { text: stdout || "(no output)", note: res.truncated ? "output truncated (" + cfg.maxOutputBytes + " bytes)" : undefined };
+  const ok = { text: stdout || "(no output)" };
+  if (res.truncated) ok.note = "output truncated (" + cfg.maxOutputBytes + " bytes)";
+  return ok;
 }
 
 function apply(ctx, config) {
