@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-matlab-agent",
-  "description": "Native MATLAB tools for DeepSeek Harness: the MATLAB MCP Core Server surface (evaluate/check/run/start/stop sessions) exposed as native tools on top of the local mat CLI — no MCP client, no resident MCP schemas.",
+  "description": "Native MATLAB tools for DeepSeek Harness: the MATLAB MCP Core Server surface (evaluate/check/run/start/stop sessions) exposed as native tools on top of the local mat CLI — no MCP client, no resident MCP schemas. Fully compatible with the Simulink Agentic Toolkit: all nine model_* tools auto-register when it is installed.",
   "version": "0.2.0",
   "private": true,
   "type": "module",

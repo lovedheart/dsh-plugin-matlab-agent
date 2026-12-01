@@ -8,7 +8,10 @@ No MCP client and no resident MCP tool schemas — each call shells out to the
 
 The tool names and arguments mirror upstream `matlab-mcp-server` v0.15.0, plus a
 `session_id` on every session-scoped tool so several headless MATLABs can be
-addressed at once.
+addressed at once. When the [Simulink Agentic
+Toolkit](https://github.com/matlab/simulink-agentic-toolkit) is installed, it is
+fully compatible: all nine `model_*` tools (read/edit/check/test a model,
+headless) register automatically — see below.
 
 ## Sessions
 
